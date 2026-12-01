@@ -412,3 +412,40 @@ Both this card and the existing LSP hover card used to close before you could re
 2. "Is the pointer still near the card" was measured from an anchor captured when the card was *requested*, not when it opened. A hover response can take seconds, so the card could appear anchored to where the pointer used to be, and the very next move read as "left the card".
 
 `makeCardKeeper(el, { hide })` replaces both with one document-level pointer track — so the pointer is never unobserved, wherever it goes — one timer per card, and every decision made against where the pointer is *now*: inside the card (plus slack), or anywhere in the rectangle spanned by the anchor and the card, which is the path a pointer travelling towards it takes. `reanchor()` moves that rectangle's origin when an awaited card finally renders, so a slow response can't strand it.
+
+## 11. Submodules & Nested Repositories
+
+A served folder often holds other repositories: submodules, or plain clones the parent does not track (a workspace repo with a `projects/` folder of clones). The parent's `git status` says almost nothing about them. A submodule is one gitlink entry; an untracked clone is one `? dir/` row, even with `-uall`, because git never descends into another repository. Read literally, every clone gets a `U` badge whether or not anything changed in it, and the files that did change inside get no badge and no diff.
+
+### Status
+
+`gitParseStatus` (`git.go`) parses the parent's porcelain output and collects the repositories to ask separately:
+
+- **An untracked `dir/` that is a repository root** (`hasGitDir`: a `.git` gitdir file, or a `.git` folder with a `HEAD`). The folder row is dropped in favour of the clone's own entries.
+- **A submodule whose `<sub>` field reports modified or untracked content** (`S.M.`, `S..U`). Clean submodules cost no subprocess.
+
+Each one runs its own `git status --porcelain=v2 -z -uall` through `gitInnerStatus`, and its entries (status, staged and partially staged alike) are merged in under the inner repository's path, so the tree, the changed-files list and `HasDiffAvailable` see ordinary file paths. The parse recurses, so a repository inside a nested one is found the same way.
+
+A submodule's own gitlink keeps a status only when the gitlink itself changed: a moved commit, an addition or removal in the index, or a deleted folder. Content-only changes are left to the files they touch. A folder node carrying a status of its own (such a gitlink) is marked `Dirty` like one with changed descendants.
+
+Three rules keep this safe and bounded:
+
+- **One cap on processes.** Inner statuses run in parallel through `gitSlots` (8 at a time). A slot is held only while a process runs, never while waiting on a nested call, so recursion cannot deadlock on it. A workspace of clones costs about as long as its slowest clone, not the sum.
+- **Never write an inner index.** `gitInnerCmd` sets `GIT_OPTIONAL_LOCKS=0`, so a status poll never takes `index.lock` in a repository where someone may be committing.
+- **Fail back to the parent's view.** If an inner status fails (safe.directory, a corrupt index), the parent's own entry for it is kept, so a broken clone shows as the untracked folder it was instead of vanishing as if clean. `GIT_CEILING_DIRECTORIES` stops git from walking up and answering for the parent.
+
+The watcher's worktree poll runs the same code, so changes inside a clone arrive on the SSE stream on the next tick. Its `.git` metadata fast path still watches only the served repository; a commit made inside a clone is picked up by the poll, not instantly.
+
+### Per-File Calls
+
+`gitOwner(root, relpath)` finds the repository that tracks a path: the deepest folder on the way down to it that is a repository root. It only stats the disk, so it costs no git process, and a deleted file still resolves through the folders that remain.
+
+- **Diff and gutter**: `gitDiffAgainst` diffs a file in an inner repository against that repository's `HEAD`, whatever `base` is. A PR's merge-base is a commit of the served repository, which the inner one does not have.
+- **Stage, unstage, single-hunk actions**: `gitStage`, `gitUnstage` and `gitApplyHunk` run in the owning repository. The served one silently ignores such a path.
+- **Commit** covers the served repository only. When nothing is staged there but an inner repository holds staged changes, `handleGitCommit` and `handleGitCommitMessage` refuse and name that repository (`gitInnerStaged`), instead of falling through to "nothing staged, so stage everything here and commit it".
+
+Not covered: commit, push and pull for an inner repository, commit-pinned diffs (`ref`) of its files, and a served folder that is not itself a repository but contains some.
+
+### Tree
+
+`.git` is skipped by name whether it is a folder or a file (`vcsDirs` in `index.go`). A submodule's or linked worktree's `.git` is a file, which the folder-only `.git/` ignore rule let through into the tree and the search index.

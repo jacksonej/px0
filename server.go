@@ -2041,6 +2041,13 @@ func (s *Server) handleGitHunk(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true, "path": rel, "action": body.Action})
 }
 
+// innerStagedMsg explains why commit refuses when the only staged changes sit
+// in a repository nested inside the served one: falling through would stage and
+// commit everything in the served repository instead.
+func innerStagedMsg(inner string) string {
+	return "the staged changes are in the nested repository " + inner + "; px0 commits the workspace repository only, so commit them from " + inner
+}
+
 // handleGitCommit commits whatever is currently staged (POST {message}).
 func (s *Server) handleGitCommit(w http.ResponseWriter, r *http.Request) {
 	if !localPost(w, r) {
@@ -2054,8 +2061,14 @@ func (s *Server) handleGitCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	root := s.ix.Root()
-	if len(gitStagedPaths(root)) == 0 && gitHasUncommittedChanges(root) {
-		_ = gitStage(root, ".")
+	if len(gitStagedPaths(root)) == 0 {
+		if inner := gitInnerStaged(root); inner != "" {
+			fail(w, http.StatusBadRequest, innerStagedMsg(inner))
+			return
+		}
+		if gitHasUncommittedChanges(root) {
+			_ = gitStage(root, ".")
+		}
 	}
 	if err := gitCommit(root, strings.TrimSpace(body.Message)); err != nil {
 		fail(w, http.StatusBadGateway, err.Error())
@@ -2082,6 +2095,10 @@ func (s *Server) handleGitCommitMessage(w http.ResponseWriter, r *http.Request) 
 	root := s.ix.Root()
 	files := gitStagedFiles(root)
 	if len(files) == 0 {
+		if inner := gitInnerStaged(root); inner != "" {
+			fail(w, http.StatusBadRequest, innerStagedMsg(inner))
+			return
+		}
 		// Auto-stage all uncommitted changes if nothing is staged
 		if gitHasUncommittedChanges(root) {
 			_ = gitStage(root, ".")

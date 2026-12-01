@@ -115,23 +115,95 @@ func repoRelKey(info gitInfo, root string) func(string) (string, bool) {
 	}
 }
 
-// gitStatusAndStagedAgainst runs a single `git status --porcelain=v2 -z -uall`
-// command to extract both working-tree status codes and staged index paths,
-// plus the staged paths modified again in the worktree since (partial),
-// and optionally overlays diffs against base and head (for PR review mode)
-// without spawning duplicate git status processes.
-func gitStatusAndStagedAgainst(root, base, head string) (status map[string]string, staged, partial map[string]bool, yourStatus map[string]string) {
-	info := gitProbe(root)
-	if !info.ok {
-		return nil, nil, nil, nil
-	}
-	out, err := exec.Command("git", "-C", root, "status", "--porcelain=v2", "-z", "-uall").Output()
-	if err != nil {
-		return nil, nil, nil, nil
-	}
-	key := repoRelKey(info, root)
+// gitSlots caps how many git processes the nested-repository calls run at once.
+// A slot is held only while a process runs, never while waiting on another
+// call, so recursing through nested repositories cannot deadlock on it.
+var gitSlots = make(chan struct{}, 8)
 
-	wtStatus := map[string]string{}
+// gitInnerCmd is a git command for a repository nested inside the served one (a
+// submodule, or a clone the parent does not track). GIT_OPTIONAL_LOCKS=0 keeps
+// git from writing refreshed stat data to that repository's index, so px0 never
+// holds its index.lock while someone commits there.
+func gitInnerCmd(dir string, args ...string) *exec.Cmd {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	return cmd
+}
+
+// gitInnerOutput runs cmd within the process cap and returns its standard output.
+func gitInnerOutput(cmd *exec.Cmd) ([]byte, error) {
+	gitSlots <- struct{}{}
+	defer func() { <-gitSlots }()
+	return cmd.Output()
+}
+
+// hasGitDir reports whether dir is the root of a repository inside another: it
+// holds a .git that is a gitdir file (a submodule or linked worktree) or a
+// directory with a HEAD. A stray empty .git folder is not one.
+func hasGitDir(dir string) bool {
+	st, err := os.Lstat(filepath.Join(dir, ".git"))
+	if err != nil {
+		return false
+	}
+	if st.IsDir() {
+		_, err = os.Lstat(filepath.Join(dir, ".git", "HEAD"))
+		return err == nil
+	}
+	return st.Mode().IsRegular()
+}
+
+// gitOwner finds the repository that tracks relpath (relative to the served
+// root): the deepest folder on the way down to it that holds a .git. nested is
+// false when that is the served repository itself; otherwise dir is the inner
+// repository's root and name is relpath relative to it ("." for the root
+// itself). Looked up on disk, so it costs no git process, and a deleted file
+// still resolves through the folders that remain.
+func gitOwner(root, relpath string) (dir, name string, nested bool) {
+	rel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(relpath)))
+	if relpath == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(filepath.FromSlash(rel)) {
+		return root, relpath, false
+	}
+	parts := strings.Split(rel, "/")
+	for i := len(parts); i > 0; i-- {
+		d := filepath.Join(root, filepath.FromSlash(strings.Join(parts[:i], "/")))
+		if hasGitDir(d) {
+			if i == len(parts) {
+				return d, ".", true
+			}
+			return d, strings.Join(parts[i:], "/"), true
+		}
+	}
+	return root, relpath, false
+}
+
+// gitInnerStatus is the status of a repository nested inside the served one,
+// keyed relative to its own root. ok is false when git status did not run
+// there (safe.directory, a corrupt index, a .git that is not a repository), so
+// a failure is told apart from a clean repository.
+func gitInnerStatus(abs string) (wtStatus map[string]string, staged, partial map[string]bool, ok bool) {
+	cmd := gitInnerCmd(abs, "status", "--porcelain=v2", "-z", "-uall")
+	// Never walk up into the parent if abs turns out not to be a repository:
+	// its status would be read as abs's own, and find abs inside it again.
+	cmd.Env = append(cmd.Env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(abs))
+	out, err := gitInnerOutput(cmd)
+	if err != nil {
+		return nil, nil, nil, false
+	}
+	wtStatus, staged, partial = gitParseStatus(out, abs, func(p string) (string, bool) { return p, true })
+	return wtStatus, staged, partial, true
+}
+
+// gitParseStatus reads `git status --porcelain=v2 -z` output for the repository
+// at toplevel into working-tree status codes, staged paths and partially staged
+// paths, all keyed through key.
+//
+// Repositories inside this one are then asked for their own status: submodules
+// holding changed content, and repositories cloned into the tree without being
+// submodules, which the parent sees only as one untracked "dir/". Their entries
+// land under the inner repository's path, so each changed file gets its own
+// badge and diff. If an inner status fails, the parent's view of it is kept.
+func gitParseStatus(out []byte, toplevel string, key func(string) (string, bool)) (wtStatus map[string]string, staged, partial map[string]bool) {
+	wtStatus = map[string]string{}
 	staged = map[string]bool{}
 	partial = map[string]bool{}
 	markStaged := func(k, xy string) {
@@ -142,6 +214,10 @@ func gitStatusAndStagedAgainst(root, base, head string) (status map[string]strin
 			}
 		}
 	}
+	// prefix is where the inner entries land; key and code are what the parent
+	// saw, restored if the inner status fails.
+	type nested struct{ abs, prefix, key, code string }
+	var inner []nested
 	fields := strings.Split(string(out), "\x00")
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
@@ -149,16 +225,41 @@ func gitStatusAndStagedAgainst(root, base, head string) (status map[string]strin
 			continue
 		}
 		switch f[0] {
-		case '?': // "? <path>"
-			if k, ok := key(f[2:]); ok {
+		case '?': // "? <path>"; with -uall a folder ("dir/") only at a repository boundary
+			p := f[2:]
+			if k, ok := key(p); ok {
+				if strings.HasSuffix(p, "/") {
+					if abs := filepath.Join(toplevel, filepath.FromSlash(p)); hasGitDir(abs) {
+						inner = append(inner, nested{abs: abs, prefix: k, key: k, code: "U"})
+						continue
+					}
+				}
 				wtStatus[k] = "U" // untracked
 			}
 		case '1': // "1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>"
 			p := strings.SplitN(f, " ", 9)
 			if len(p) == 9 {
 				if k, ok := key(p[8]); ok {
-					wtStatus[k] = mapXY(p[1])
-					markStaged(k, p[1])
+					if sub := p[2]; len(sub) == 4 && sub[0] == 'S' {
+						// A submodule ("S<c><m><u>"). The superproject sees only its
+						// gitlink, which gets a status of its own unless all that
+						// changed is the content inside it (".M" with no new commit):
+						// a moved commit (C), an addition or removal in the index, or
+						// a deleted folder (".D") all show. Modified (M) or untracked
+						// (U) content is asked of the submodule below. Clean ones
+						// cost no subprocess.
+						if sub[1] == 'C' || p[1] != ".M" {
+							wtStatus[k] = mapXY(p[1])
+						}
+						markStaged(k, p[1])
+						if sub[2] == 'M' || sub[3] == 'U' {
+							abs := filepath.Join(toplevel, filepath.FromSlash(p[8]))
+							inner = append(inner, nested{abs: abs, prefix: k + "/", key: k, code: mapXY(p[1])})
+						}
+					} else {
+						wtStatus[k] = mapXY(p[1])
+						markStaged(k, p[1])
+					}
 				}
 			}
 		case '2': // "2 <XY> ... <Rscore> <path>", then original path in the next field
@@ -180,6 +281,54 @@ func gitStatusAndStagedAgainst(root, base, head string) (status map[string]strin
 			}
 		}
 	}
+	// Each inner repository runs its own status in parallel (recursing into its
+	// own nested ones), within the shared cap on git processes: a workspace of
+	// clones costs about as long as its slowest clone, not the sum of them.
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, n := range inner {
+		wg.Add(1)
+		go func(n nested) {
+			defer wg.Done()
+			st, sg, pt, ok := gitInnerStatus(n.abs)
+			mu.Lock()
+			defer mu.Unlock()
+			if !ok {
+				wtStatus[n.key] = n.code
+				return
+			}
+			for p, code := range st {
+				wtStatus[n.prefix+p] = code
+			}
+			for p := range sg {
+				staged[n.prefix+p] = true
+			}
+			for p := range pt {
+				partial[n.prefix+p] = true
+			}
+		}(n)
+	}
+	wg.Wait()
+	return wtStatus, staged, partial
+}
+
+// gitStatusAndStagedAgainst runs a single `git status --porcelain=v2 -z -uall`
+// command (plus one per changed submodule or nested clone, see gitParseStatus)
+// to extract both working-tree status codes and staged index paths,
+// plus the staged paths modified again in the worktree since (partial),
+// and optionally overlays diffs against base and head (for PR review mode)
+// without spawning duplicate git status processes.
+func gitStatusAndStagedAgainst(root, base, head string) (status map[string]string, staged, partial map[string]bool, yourStatus map[string]string) {
+	info := gitProbe(root)
+	if !info.ok {
+		return nil, nil, nil, nil
+	}
+	out, err := exec.Command("git", "-C", root, "status", "--porcelain=v2", "-z", "-uall").Output()
+	if err != nil {
+		return nil, nil, nil, nil
+	}
+	key := repoRelKey(info, root)
+	wtStatus, staged, partial := gitParseStatus(out, info.toplevel, key)
 
 	overlayDiff := func(ref string) map[string]string {
 		m := make(map[string]string, len(wtStatus))
@@ -418,6 +567,11 @@ func gitStage(root, relpath string) error {
 	if relpath == "" {
 		relpath = "."
 	}
+	// A path inside a submodule or a clone is staged in that repository; the
+	// served one would silently ignore it.
+	if dir, name, nested := gitOwner(root, relpath); nested {
+		root, relpath = dir, name
+	}
 	out, err := exec.Command("git", "-C", root, "add", "-A", "--", relpath).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git add: %w: %s", err, strings.TrimSpace(string(out)))
@@ -429,6 +583,9 @@ func gitStage(root, relpath string) error {
 func gitUnstage(root, relpath string) error {
 	if relpath == "" {
 		relpath = "."
+	}
+	if dir, name, nested := gitOwner(root, relpath); nested {
+		root, relpath = dir, name
 	}
 	out, err := exec.Command("git", "-C", root, "reset", "HEAD", "--", relpath).CombinedOutput()
 	if err != nil {
@@ -460,13 +617,17 @@ func gitApplyHunk(root, relpath, hunk, action string) error {
 		return err
 	}
 	repoRel = filepath.ToSlash(repoRel)
+	top := info.toplevel
+	if dir, name, nested := gitOwner(root, relpath); nested {
+		top, repoRel = dir, name
+	}
 
 	var patch strings.Builder
 	fmt.Fprintf(&patch, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n%s\n", repoRel, repoRel, repoRel, repoRel, hunk)
 	patchBytes := []byte(patch.String())
 
 	runApply := func(flags ...string) ([]byte, error) {
-		args := append([]string{"-C", info.toplevel, "apply", "--unidiff-zero", "--whitespace=nowarn"}, flags...)
+		args := append([]string{"-C", top, "apply", "--unidiff-zero", "--whitespace=nowarn"}, flags...)
 		args = append(args, "-")
 		cmd := exec.Command("git", args...)
 		cmd.Stdin = bytes.NewReader(patchBytes)
@@ -600,6 +761,25 @@ func gitRestoreSnapshotPaths(root, snapshotSHA string, paths []string) error {
 		}
 	}
 	return nil
+}
+
+// gitInnerStaged names a repository nested inside the served one (relative to
+// root) that holds staged changes, or "" if none does. Commit covers the served
+// repository only, so its handlers refuse instead of committing something else
+// when what the user staged lives in an inner repository.
+func gitInnerStaged(root string) string {
+	_, staged, _, _ := gitStatusAndStagedAgainst(root, "HEAD", "")
+	var first string
+	for p := range staged {
+		if dir, _, nested := gitOwner(root, p); nested {
+			if rel, err := filepath.Rel(root, dir); err == nil {
+				if rel = filepath.ToSlash(rel); first == "" || rel < first {
+					first = rel
+				}
+			}
+		}
+	}
+	return first
 }
 
 // gitCommit commits whatever is currently staged. Refuses up front when
@@ -847,6 +1027,21 @@ func gitFilesBetween(root, from, to string) map[string]string {
 func gitDiffAgainst(root, relpath, base string) string {
 	if !gitAvailable(root) {
 		return ""
+	}
+	// A file inside a submodule or a clone belongs to that repository: the
+	// served one sees only a gitlink or an untracked folder there and prints
+	// nothing. base names a commit of the served repository, which the inner
+	// one does not have, so such a file always diffs against its own HEAD.
+	if dir, name, nested := gitOwner(root, relpath); nested {
+		out, err := gitInnerOutput(gitInnerCmd(dir, "diff", "--no-color", "HEAD", "--", name))
+		if err != nil {
+			// Unborn HEAD: diff against the empty tree, as below.
+			out, err = gitInnerOutput(gitInnerCmd(dir, "diff", "--no-color", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "--", name))
+			if err != nil {
+				return ""
+			}
+		}
+		return string(out)
 	}
 	out, err := exec.Command("git", "-C", root, "diff", "--no-color", base, "--", relpath).Output()
 	if err != nil {

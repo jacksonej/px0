@@ -35,6 +35,9 @@ type Node struct {
 
 // vcsDirs are version control internals. Unlike other ignored entries they are
 // not even listed: nobody reads them, and .git is present in nearly every repo.
+// Matched by name, file or directory: the .git of a submodule or linked
+// worktree is a file pointing at its gitdir, which the dir-only ".git/" default
+// rule would let through.
 var vcsDirs = map[string]bool{".git": true, ".hg": true, ".svn": true}
 
 // Index maintains in-memory representation of the workspace filesystem:
@@ -250,7 +253,7 @@ func (ix *Index) listIgnored(dir string) ([]Node, bool) {
 	}
 	kids := make([]Node, 0, len(ents))
 	for _, e := range ents {
-		if e.Type()&os.ModeSymlink != 0 {
+		if e.Type()&os.ModeSymlink != 0 || vcsDirs[e.Name()] {
 			continue
 		}
 		kids = append(kids, Node{Name: e.Name(), Path: dir + "/" + e.Name(), Dir: e.IsDir(), Ignored: true})
@@ -435,12 +438,13 @@ func (ix *Index) Build() {
 			if e.Type()&os.ModeSymlink != 0 {
 				continue
 			}
+			if vcsDirs[name] {
+				continue
+			}
 			if ig.Match(childRel, isDir) {
 				// Listed so the tree can show it dimmed, but never walked or
 				// indexed, so search and quick open stay out of it.
-				if !(isDir && vcsDirs[name]) {
-					kids = append(kids, Node{Name: name, Path: childRel, Dir: isDir, Ignored: true})
-				}
+				kids = append(kids, Node{Name: name, Path: childRel, Dir: isDir, Ignored: true})
 				continue
 			}
 			if isDir {
@@ -507,7 +511,8 @@ func (ix *Index) Build() {
 				}
 				p := kids[i].Path
 				if kids[i].Dir {
-					kids[i].Dirty = dirtyDirs[p]
+					// A submodule whose commit moved carries a status on its own path.
+					kids[i].Dirty = dirtyDirs[p] || gs[p] != ""
 					kids[i].YourDirty = yourDirtyDirs[p]
 				} else {
 					kids[i].Status = gs[p]
@@ -751,7 +756,7 @@ func (ix *Index) UpdateGitStatus() (count int, files []string, changed bool, sta
 		filtered := kids[:0]
 		for _, node := range kids {
 			if node.Dir {
-				node.Dirty = newDirtyDirs[node.Path]
+				node.Dirty = newDirtyDirs[node.Path] || gs[node.Path] != ""
 				node.YourDirty = newYourDirtyDirs[node.Path]
 				filtered = append(filtered, node)
 			} else {
@@ -849,7 +854,7 @@ func (ix *Index) TouchPath(rel string) {
 
 	isDir := info.IsDir()
 	name := parts[len(parts)-1]
-	if isDir && vcsDirs[name] {
+	if vcsDirs[name] {
 		return
 	}
 	ignored := ig.Match(rel, isDir)
